@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from .config import settings
 from .db import Base, engine, get_db, SessionLocal
 from .models import BrandConfig, Conversation, CustomerOptOut, Message, Shipment, Timeline, TMSOperation
-from .logic import detect_language, extract_address, extract_reattempt, is_abusive, is_confirmation, is_stop, localized, valid_reattempt
+from .logic import brand_message, detect_language, extract_address, extract_reattempt, is_abusive, is_confirmation, is_negative, is_stop, localized, valid_reattempt
 from .tms import TMSClient, TMSFailure
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
