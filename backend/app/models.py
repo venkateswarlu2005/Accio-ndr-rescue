@@ -12,6 +12,7 @@ class Shipment(Base):
     awb: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     ndr_id: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     reason_code: Mapped[str] = mapped_column(String(80), index=True)
+    brand_name: Mapped[str] = mapped_column(String(120), default="", index=True)
     status: Mapped[str] = mapped_column(String(40), default="open", index=True)
     language: Mapped[str] = mapped_column(String(20), default="en")
     city: Mapped[str] = mapped_column(String(120), default="")
@@ -77,3 +78,12 @@ class CustomerOptOut(Base):
     shipment_id: Mapped[str] = mapped_column(ForeignKey("shipments.id"), unique=True, index=True)
     source: Mapped[str] = mapped_column(String(40), default="customer")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class BrandConfig(Base):
+    __tablename__ = "brand_configs"
+    brand_name: Mapped[str] = mapped_column(String(120), primary_key=True)
+    tone: Mapped[str] = mapped_column(String(30), default="warm")
+    allowed_actions: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["reattempt", "address_update", "prepaid", "rto", "opt_out"])
+    languages: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["en", "hi", "hinglish", "ta"])
+    greetings: Mapped[dict[str, str]] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)

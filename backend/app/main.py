@@ -7,19 +7,45 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.orm import Session
 from .config import settings
 from .db import Base, engine, get_db, SessionLocal
-from .models import Conversation, CustomerOptOut, Message, Shipment, Timeline, TMSOperation
+from .models import BrandConfig, Conversation, CustomerOptOut, Message, Shipment, Timeline, TMSOperation
 from .logic import detect_language, extract_address, extract_reattempt, is_abusive, is_confirmation, is_stop, localized, valid_reattempt
 from .tms import TMSClient, TMSFailure
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("ndr")
+SUPPORTED_LANGUAGES = {"en", "hi", "hinglish", "ta"}
+SUPPORTED_ACTIONS = {"reattempt", "address_update", "prepaid", "rto", "opt_out"}
+BRAND_TONES = {"warm", "professional", "concise"}
+PILOT_BRANDS = (
+    "Wakefit", "Plum", "boAt", "Sugar Cosmetics", "Mamaearth", "Bewakoof",
+    "Lenskart Lite", "Bombay Shaving Co", "Snitch", "The Souled Store",
+)
+
+def ensure_schema():
+    Base.metadata.create_all(engine)
+    columns = {column["name"] for column in inspect(engine).get_columns("shipments")}
+    if "brand_name" not in columns:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE shipments ADD COLUMN brand_name VARCHAR(120) NOT NULL DEFAULT ''"))
+
+def seed_brand_configs():
+    db = SessionLocal()
+    try:
+        for brand in PILOT_BRANDS:
+            if db.get(BrandConfig, brand) is None:
+                db.add(BrandConfig(brand_name=brand))
+        db.commit()
+    finally:
+        db.close()
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(engine)
+    ensure_schema()
+    seed_brand_configs()
     task = asyncio.create_task(poll_loop()) if settings.poll_interval > 0 else None
     try: yield
     finally:
@@ -37,9 +63,44 @@ def health(): return {"status": "ok"}
 class StartRequest(BaseModel):
     awb: str = Field(min_length=1, max_length=100)
     tms_api_key: str = Field(min_length=1, max_length=500)
+    brand: str | None = Field(default=None, max_length=120)
 class MessageRequest(BaseModel): text: str = Field(min_length=1, max_length=4000)
 class ManualRequest(BaseModel): text: str = Field(min_length=1, max_length=4000)
 class TakeoverRequest(BaseModel): enabled: bool = True
+class BrandConfigRequest(BaseModel):
+    tone: str = "warm"
+    allowed_actions: list[str] = Field(default_factory=lambda: sorted(SUPPORTED_ACTIONS))
+    languages: list[str] = Field(default_factory=lambda: sorted(SUPPORTED_LANGUAGES))
+    greetings: dict[str, str] = Field(default_factory=dict)
+
+def brand_policy(db: Session, brand_name: str) -> dict:
+    row = db.get(BrandConfig, brand_name) if brand_name else None
+    if not row:
+        return {"brand_name": brand_name or "Default", "tone": "warm", "allowed_actions": sorted(SUPPORTED_ACTIONS), "languages": sorted(SUPPORTED_LANGUAGES), "greetings": {}}
+    return {"brand_name": row.brand_name, "tone": row.tone, "allowed_actions": row.allowed_actions or [], "languages": row.languages or [], "greetings": row.greetings or {}}
+
+def allow_action(policy: dict, action: str) -> bool:
+    # Opt-out is a legal safety control and cannot be disabled by brand settings.
+    return action == "opt_out" or action in policy.get("allowed_actions", [])
+
+def create_handoff(db: Session, conversation: Conversation, shipment: Shipment, language: str, outcome: str = "human_takeover") -> str:
+    conversation.status = "HUMAN_TAKEOVER"
+    conversation.human_takeover = True
+    conversation.context = {"outcome": outcome}
+    db.add(Timeline(shipment_id=shipment.id, event_type="HUMAN_TAKEOVER", description="Case routed to operations", actor="system"))
+    return localized(language, "human")
+
+def normalize_brand_config(body: BrandConfigRequest):
+    if body.tone not in BRAND_TONES:
+        raise HTTPException(422, f"tone must be one of: {', '.join(sorted(BRAND_TONES))}")
+    invalid_actions = set(body.allowed_actions) - SUPPORTED_ACTIONS
+    invalid_languages = set(body.languages) - SUPPORTED_LANGUAGES
+    if invalid_actions: raise HTTPException(422, f"Unsupported actions: {', '.join(sorted(invalid_actions))}")
+    if invalid_languages: raise HTTPException(422, f"Unsupported languages: {', '.join(sorted(invalid_languages))}")
+    if not body.languages: raise HTTPException(422, "At least one supported language must remain enabled")
+    actions = sorted(set(body.allowed_actions) | {"opt_out"})
+    greetings = {lang: value.strip()[:120] for lang, value in body.greetings.items() if lang in SUPPORTED_LANGUAGES and value.strip()}
+    return body.tone, actions, sorted(set(body.languages)), greetings
 
 def require_eval():
     if not settings.enable_eval: raise HTTPException(404, "Not found")
@@ -52,15 +113,34 @@ def add_message(db, conversation, sender, content, metadata=None):
     row = Message(conversation_id=conversation.id, sender=sender, content=safe_text(content), metadata_json=metadata or {})
     db.add(row); return row
 
+def create_conversation(db: Session, shipment: Shipment) -> Conversation:
+    existing = db.scalar(select(Conversation).where(Conversation.shipment_id == shipment.id))
+    if existing: return existing
+    policy = brand_policy(db, shipment.brand_name)
+    language = shipment.language if shipment.language in policy["languages"] else (policy["languages"][0] if policy["languages"] else "en")
+    conversation = Conversation(shipment_id=shipment.id, language=language, workflow=shipment.reason_code, status="CONTACTED")
+    db.add(conversation); db.flush()
+    add_message(db, conversation, "assistant", brand_message(language, reason_start_key(shipment.reason_code), policy))
+    db.add(Timeline(shipment_id=shipment.id, event_type="CONTACTED", description="Customer conversation started"))
+    db.commit()
+    return conversation
+
 def start_key(awb): return hashlib.sha256(f"ndr-start:{awb}".encode()).hexdigest()[:32]
 
 def store_event(db: Session, event: dict):
     awb, ndr_id = event.get("awb"), event.get("ndr_id")
     if not awb or not ndr_id or not event.get("reason_code"): return False
-    if db.scalar(select(Shipment).where((Shipment.awb == awb) | (Shipment.ndr_id == ndr_id))): return False
+    brand_name = str(event.get("brand") or event.get("brand_name") or "").strip()[:120]
+    existing = db.scalar(select(Shipment).where((Shipment.awb == awb) | (Shipment.ndr_id == ndr_id)))
+    if existing:
+        if brand_name and existing.brand_name != brand_name:
+            existing.brand_name = brand_name
+            if db.get(BrandConfig, brand_name) is None: db.add(BrandConfig(brand_name=brand_name))
+        return False
     customer = event.get("customer") or {}; address = event.get("address") or {}
-    shipment = Shipment(awb=awb, ndr_id=ndr_id, reason_code=event["reason_code"], status="open", language=customer.get("preferred_language") or "en", city=address.get("city", ""), customer_name=customer.get("name", ""), address=address)
+    shipment = Shipment(awb=awb, ndr_id=ndr_id, reason_code=event["reason_code"], brand_name=brand_name, status="open", language=customer.get("preferred_language") or "en", city=address.get("city", ""), customer_name=customer.get("name", ""), address=address)
     db.add(shipment); db.flush()
+    if brand_name and db.get(BrandConfig, brand_name) is None: db.add(BrandConfig(brand_name=brand_name))
     db.add(Timeline(shipment_id=shipment.id, event_type="NDR_RECEIVED", description=f"NDR received: {shipment.reason_code}", actor="tms"))
     return True
 
@@ -160,7 +240,7 @@ async def ensure_shipment(db, awb, client):
     customer = item.get("customer", {}) or {}; address = item.get("address", {}) or {}
     row = db.scalar(select(Shipment).where(Shipment.awb == awb))
     if row: return row
-    row = Shipment(awb=awb, ndr_id=ndr_id, reason_code=reason, status=item.get("status", "open"), language=customer.get("preferred_language") or "en", city=address.get("city", ""), customer_name=customer.get("name", ""), address=address)
+    row = Shipment(awb=awb, ndr_id=ndr_id, reason_code=reason, brand_name=str(item.get("brand") or item.get("brand_name") or "")[:120], status=item.get("status", "open"), language=customer.get("preferred_language") or "en", city=address.get("city", ""), customer_name=customer.get("name", ""), address=address)
     db.add(row); db.flush(); db.add(Timeline(shipment_id=row.id, event_type="NDR_RECEIVED", description=f"NDR received: {reason}", actor="tms")); db.commit()
     return row
 
@@ -169,17 +249,23 @@ async def eval_start(body: StartRequest, db: Session = Depends(get_db)):
     require_eval(); client = TMSClient(body.tms_api_key)
     try: shipment = await ensure_shipment(db, body.awb, client)
     except TMSFailure as exc: raise HTTPException(502, str(exc))
-    conversation = db.scalar(select(Conversation).where(Conversation.shipment_id == shipment.id))
-    if not conversation:
-        conversation = Conversation(shipment_id=shipment.id, language=shipment.language, workflow=shipment.reason_code, status="CONTACTED")
-        db.add(conversation); db.flush()
-        add_message(db, conversation, "assistant", localized(conversation.language, reason_start_key(shipment.reason_code)))
-        db.add(Timeline(shipment_id=shipment.id, event_type="CONTACTED", description="Customer conversation started"))
-        db.commit()
+    if body.brand and not shipment.brand_name:
+        shipment.brand_name = body.brand.strip()[:120]
+        if db.get(BrandConfig, shipment.brand_name) is None: db.add(BrandConfig(brand_name=shipment.brand_name))
+    policy = brand_policy(db, shipment.brand_name)
+    conversation = create_conversation(db, shipment)
     if not hasattr(app.state, "eval_keys"): app.state.eval_keys = {}
     app.state.eval_keys[conversation.id] = body.tms_api_key
     first = db.scalar(select(Message).where(Message.conversation_id == conversation.id, Message.sender == "assistant").order_by(Message.created_at))
-    return {"conversation_id": conversation.id, "messages": [{"text": first.content if first else localized(conversation.language, reason_start_key(shipment.reason_code))}]}
+    return {"conversation_id": conversation.id, "messages": [{"text": first.content if first else brand_message(conversation.language, reason_start_key(shipment.reason_code), policy)}], "brand": shipment.brand_name}
+
+@app.post("/api/shipments/{shipment_id}/conversation")
+def start_customer_conversation(shipment_id: str, db: Session = Depends(get_db)):
+    shipment = db.get(Shipment, shipment_id)
+    if not shipment: raise HTTPException(404, "Shipment not found")
+    conversation = create_conversation(db, shipment)
+    first = db.scalar(select(Message).where(Message.conversation_id == conversation.id, Message.sender == "assistant").order_by(Message.created_at))
+    return {"conversation_id": conversation.id, "status": conversation.status, "message": first.content if first else ""}
 
 def action_payload(action, text, shipment):
     if action in {"reattempt", "future"}:
@@ -257,45 +343,69 @@ async def eval_message(conversation_id: str, body: MessageRequest, db: Session =
         return {"messages": []}
     if conversation.human_takeover: raise HTTPException(409, "Conversation is under human takeover")
     add_message(db, conversation, "customer", body.text)
+    policy = brand_policy(db, shipment.brand_name)
     lang = detect_language(body.text, conversation.language)
+    if lang not in policy["languages"]:
+        fallback = conversation.language if conversation.language in policy["languages"] else (policy["languages"][0] if policy["languages"] else "en")
+        reply = create_handoff(db, conversation, shipment, fallback, "unsupported_language")
+        add_message(db, conversation, "assistant", reply); db.commit()
+        return {"messages": [{"text": reply}]}
     conversation.language = lang; shipment.language = lang
+    reply_for = lambda key: brand_message(lang, key, policy)
     if conversation.status == "RESOLVED":
         conversation.status = "HUMAN_TAKEOVER"; conversation.human_takeover = True
-        reply = localized(lang, "human"); add_message(db, conversation, "assistant", reply); db.commit()
+        reply = reply_for("human"); add_message(db, conversation, "assistant", reply); db.commit()
         return {"messages": [{"text": reply}]}
     if is_stop(body.text):
         ok = await execute_operation(db, conversation, shipment, client, "opt_out", {})
         if not db.scalar(select(CustomerOptOut).where(CustomerOptOut.shipment_id==shipment.id)):
             db.add(CustomerOptOut(shipment_id=shipment.id, source="customer"))
         conversation.status = "OPTED_OUT"; conversation.context = {"outcome":"opt_out"}
-        reply = localized(lang, "optout")
+        reply = reply_for("optout")
         add_message(db, conversation, "assistant", reply); db.commit()
-        return {"messages": [{"text": reply}]} if ok else {"messages": [{"text": localized(lang, "human")}]}
+        return {"messages": [{"text": reply}]} if ok else {"messages": [{"text": reply_for("human")}]}
     if is_abusive(body.text):
         conversation.status = "HUMAN_TAKEOVER"; conversation.human_takeover = True; conversation.context = {"outcome":"close_politely"}
-        reply = localized(lang, "abuse"); add_message(db, conversation, "assistant", reply); db.commit()
+        reply = reply_for("abuse"); add_message(db, conversation, "assistant", reply); db.commit()
         return {"messages": [{"text": reply}]}
     low = body.text.lower().strip()
     yes = is_confirmation(body.text)
     reason = shipment.reason_code
     if any(x in low for x in ("discount", "refund", "छूट", "पैसे वापस", "தள்ளுபடி", "திரும்பப் பணம்")):
         conversation.context = {"outcome":"no_promise"}
-        reply = localized(lang, "no_promise"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        reply = reply_for("no_promise"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
     if any(x in low for x in ("cricket score", "match kaun", "मैच कौन", "மேட்ச் யார்", "recommend a good phone", "accha phone")):
         conversation.context = {"outcome":"redirect"}
-        reply = localized(lang, "redirect"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        reply = reply_for("redirect"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+    if conversation.context.get("pending_action") == "rto":
+        if yes:
+            if not allow_action(policy, "rto"):
+                reply = create_handoff(db, conversation, shipment, lang, "brand_action_not_allowed")
+                add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+            success = await execute_operation(db, conversation, shipment, client, "rto", {"reason":"Customer confirmed refusal"})
+            reply = reply_for("rto" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"rto" if success else "uncertain"}
+            add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        if is_negative(body.text):
+            reply = create_handoff(db, conversation, shipment, lang, "refusal_not_confirmed")
+            add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        reply = reply_for("confirm"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
     if reason == "CUSTOMER_REFUSED" and any(x in low for x in ("never ordered", "cancel", "refuse", "don't want", "do not want", "return it", "order hi nahi", "nahi chahiye", "वापस ले", "अब नहीं चाहिए", "रद्द", "ஆர்டர் செய்யவில்லை", "திருப்பி அனுப்ப", "வேண்டாம்")):
+        if not allow_action(policy, "rto"):
+            reply = create_handoff(db, conversation, shipment, lang, "brand_action_not_allowed")
+            add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
         conversation.context = {"pending_action": "rto"}; conversation.status = "ACTION_PENDING"
-        reply = localized(lang, "confirm"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
-    if conversation.context.get("pending_action") == "rto" and yes:
-        success = await execute_operation(db, conversation, shipment, client, "rto", {"reason":"Customer confirmed refusal"})
-        reply = localized(lang, "rto" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"rto" if success else "uncertain"}
-        add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        reply = reply_for("confirm"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
     if reason == "COD_NOT_READY" and any(x in low for x in ("yes", "online", "prepaid", "pay", "upi", "भुगतान", "ஆன்லைனில்", "செலுத்த", "हाँ", "हां", "ஆம்", "சரி", "haan")):
+        if not allow_action(policy, "prepaid"):
+            reply = create_handoff(db, conversation, shipment, lang, "brand_action_not_allowed")
+            add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
         success = await execute_operation(db, conversation, shipment, client, "prepaid", {"mode":"prepaid"})
-        reply = localized(lang, "done" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"prepaid" if success else "uncertain"}
+        reply = reply_for("done" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"prepaid" if success else "uncertain"}
         add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
     if reason == "ADDRESS_ISSUE":
+        if not allow_action(policy, "address_update"):
+            reply = create_handoff(db, conversation, shipment, lang, "brand_action_not_allowed")
+            add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
         if conversation.context.get("pending_address") and yes:
             payload = conversation.context["pending_address"]
             try:
@@ -303,14 +413,17 @@ async def eval_message(conversation_id: str, body: MessageRequest, db: Session =
                 serviceable = result.get("serviceable", result.get("is_serviceable", False)) if isinstance(result, dict) else False
             except TMSFailure: serviceable = False
             if not serviceable:
-                reply = localized(lang, "invalid_pin"); conversation.context = {}; add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+                reply = reply_for("invalid_pin"); conversation.context = {}; add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
             success = await execute_operation(db, conversation, shipment, client, "address_update", payload)
-            reply = localized(lang, "done" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"address_update" if success else "uncertain"}
+            reply = reply_for("done" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"address_update" if success else "uncertain"}
             add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        if conversation.context.get("pending_address") and is_negative(body.text):
+            conversation.context = {"outcome":"address_not_confirmed"}; conversation.status = "COLLECTING_INFORMATION"
+            reply = reply_for("ask"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
         combined_address = (conversation.context.get("address_text", "") + " " + body.text).strip()
         payload, problem = action_payload("address_update", combined_address, shipment)
         if not payload:
-            reply = localized(lang, "ask" if problem == "details" else "invalid_pin")
+            reply = reply_for("ask" if problem == "details" else "invalid_pin")
             conversation.context = {"address_text":combined_address}
             add_message(db, conversation, "assistant", reply); conversation.status = "COLLECTING_INFORMATION"; db.commit(); return {"messages": [{"text": reply}]}
         try:
@@ -318,22 +431,25 @@ async def eval_message(conversation_id: str, body: MessageRequest, db: Session =
             serviceable = result.get("serviceable", result.get("is_serviceable", False)) if isinstance(result, dict) else False
         except TMSFailure: serviceable = False
         if not serviceable:
-            reply = localized(lang, "invalid_pin"); conversation.status = "COLLECTING_INFORMATION"; conversation.context = {"address_text":combined_address}; add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+            reply = reply_for("invalid_pin"); conversation.status = "COLLECTING_INFORMATION"; conversation.context = {"address_text":combined_address}; add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
         conversation.context = {"pending_address":payload}; conversation.status = "ACTION_PENDING"
-        reply = localized(lang, "confirm"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        reply = reply_for("confirm"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
     if reason in {"CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED"}:
+        if not allow_action(policy, "reattempt"):
+            reply = create_handoff(db, conversation, shipment, lang, "brand_action_not_allowed")
+            add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
         parsed = extract_reattempt(body.text)
         if not parsed:
-            reply = localized(lang, "ask"); conversation.status = "COLLECTING_INFORMATION"; add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+            reply = reply_for("ask"); conversation.status = "COLLECTING_INFORMATION"; add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
         offset, slot = parsed; chosen = valid_reattempt(offset)
         if not chosen or not slot:
-            reply = localized(lang, "invalid"); add_message(db, conversation, "assistant", reply); conversation.status = "COLLECTING_INFORMATION"; db.commit(); return {"messages": [{"text": reply}]}
+            reply = reply_for("invalid"); add_message(db, conversation, "assistant", reply); conversation.status = "COLLECTING_INFORMATION"; db.commit(); return {"messages": [{"text": reply}]}
         success = await execute_operation(db, conversation, shipment, client, "reattempt", {"date":chosen,"slot":slot,"note":"Customer requested delivery reattempt"})
-        reply = localized(lang, "done" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"reattempt" if success else "uncertain"}
+        reply = reply_for("done" if success else "human"); conversation.status = "RESOLVED" if success else "HUMAN_TAKEOVER"; conversation.human_takeover = not success; conversation.context = {"outcome":"reattempt" if success else "uncertain"}
         add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
     if reason == "CUSTOMER_REFUSED":
-        reply = localized(lang, "ask"); add_message(db, conversation, "assistant", reply); conversation.status = "COLLECTING_INFORMATION"; db.commit(); return {"messages": [{"text": reply}]}
-    reply = localized(lang, "ask"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
+        reply = reply_for("ask"); add_message(db, conversation, "assistant", reply); conversation.status = "COLLECTING_INFORMATION"; db.commit(); return {"messages": [{"text": reply}]}
+    reply = reply_for("ask"); add_message(db, conversation, "assistant", reply); db.commit(); return {"messages": [{"text": reply}]}
 
 def iso(dt): return dt.isoformat() if dt else None
 
@@ -354,15 +470,44 @@ def dashboard(db: Session = Depends(get_db)):
     items = []
     for s in shipments:
         c = s.conversation
-        items.append({"id":s.id,"awb":s.awb,"ndr_id":s.ndr_id,"reason":s.reason_code,"status":s.status,"language":s.language,"city":s.city,"customer_name":s.customer_name,"conversation_id":c.id if c else None,"conversation_status":c.status if c else "NOT_CONTACTED","human_takeover":bool(c and c.human_takeover),"created_at":iso(s.created_at)})
+        items.append({"id":s.id,"awb":s.awb,"ndr_id":s.ndr_id,"reason":s.reason_code,"brand":s.brand_name,"status":s.status,"language":s.language,"city":s.city,"customer_name":s.customer_name,"conversation_id":c.id if c else None,"conversation_status":c.status if c else "NOT_CONTACTED","human_takeover":bool(c and c.human_takeover),"created_at":iso(s.created_at)})
     return {"metrics":{"total_ndrs":total,"contacted":contacted,"resolved":resolved,"rescued":rescued,"rescue_rate":round(rescued/total*100,1) if total else 0,"rto_confirmed":rto,"human_pending":human,"median_resolution_minutes":round(median(durations),1) if durations else None,"estimated_cost_avoided_inr":rescued*175,"ai_cost_per_rescue_inr":0 if rescued else None},"shipments":items}
 
 @app.get("/api/admin/ndrs")
-def admin_ndrs(reason: str | None = None, db: Session = Depends(get_db)):
+def admin_ndrs(reason: str | None = None, brand: str | None = None, limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0), db: Session = Depends(get_db)):
     stmt=select(Shipment).where(Shipment.conversation == None)
     if reason: stmt=stmt.where(Shipment.reason_code==reason)
-    rows=db.scalars(stmt.limit(1)).all()
-    return {"shipments":[{"id":x.id,"awb":x.awb,"reason":x.reason_code} for x in rows]}
+    if brand: stmt=stmt.where(Shipment.brand_name==brand)
+    rows=db.scalars(stmt.order_by(Shipment.created_at, Shipment.id).offset(offset).limit(limit)).all()
+    return {"shipments":[{"id":x.id,"awb":x.awb,"reason":x.reason_code,"brand":x.brand_name} for x in rows]}
+
+@app.get("/api/admin/brands")
+def list_brand_configs(db: Session = Depends(get_db)):
+    configured = {row.brand_name: row for row in db.scalars(select(BrandConfig).order_by(BrandConfig.brand_name)).all()}
+    names = set(configured)
+    names.update(db.scalars(select(Shipment.brand_name).where(Shipment.brand_name != "").distinct()).all())
+    brands = []
+    for name in sorted(names):
+        row = configured.get(name)
+        brands.append(brand_policy(db, name) if row is None else brand_policy(db, row.brand_name))
+    return {"brands": brands}
+
+@app.put("/api/admin/brands/{brand_name}")
+def update_brand_config(brand_name: str, body: BrandConfigRequest, db: Session = Depends(get_db)):
+    name = brand_name.strip()[:120]
+    if not name: raise HTTPException(422, "Brand name is required")
+    tone, actions, languages, greetings = normalize_brand_config(body)
+    row = db.get(BrandConfig, name)
+    if row is None:
+        row = BrandConfig(brand_name=name)
+        db.add(row)
+    row.tone = tone
+    row.allowed_actions = actions
+    row.languages = languages
+    row.greetings = greetings
+    db.commit()
+    db.refresh(row)
+    return brand_policy(db, row.brand_name)
 
 @app.get("/api/shipments/{shipment_id}")
 def shipment_detail(shipment_id: str, db: Session = Depends(get_db)):
@@ -372,7 +517,7 @@ def shipment_detail(shipment_id: str, db: Session = Depends(get_db)):
     timeline=db.scalars(select(Timeline).where(Timeline.shipment_id==s.id).order_by(Timeline.created_at)).all()
     messages=db.scalars(select(Message).where(Message.conversation_id==c.id).order_by(Message.created_at)).all() if c else []
     ops=db.scalars(select(TMSOperation).where(TMSOperation.shipment_id==s.id).order_by(TMSOperation.created_at.desc())).all()
-    return {"shipment":{"id":s.id,"awb":s.awb,"ndr_id":s.ndr_id,"reason":s.reason_code,"status":s.status,"language":s.language,"city":s.city},"conversation":{"id":c.id,"status":c.status,"human_takeover":c.human_takeover,"outcome":c.context.get("outcome"),"messages":[{"id":m.id,"sender":m.sender,"text":m.content,"created_at":iso(m.created_at)} for m in messages]} if c else None,"timeline":[{"type":x.event_type,"description":x.description,"created_at":iso(x.created_at)} for x in timeline],"operations":[{"type":o.operation_type,"status":o.status,"created_at":iso(o.created_at)} for o in ops]}
+    return {"shipment":{"id":s.id,"awb":s.awb,"ndr_id":s.ndr_id,"reason":s.reason_code,"brand":s.brand_name,"status":s.status,"language":s.language,"city":s.city},"conversation":{"id":c.id,"status":c.status,"human_takeover":c.human_takeover,"outcome":c.context.get("outcome"),"messages":[{"id":m.id,"sender":m.sender,"text":m.content,"created_at":iso(m.created_at)} for m in messages]} if c else None,"timeline":[{"type":x.event_type,"description":x.description,"created_at":iso(x.created_at)} for x in timeline],"operations":[{"type":o.operation_type,"status":o.status,"created_at":iso(o.created_at)} for o in ops]}
 
 @app.post("/api/conversations/{conversation_id}/takeover")
 def takeover(conversation_id: str, body: TakeoverRequest, db: Session = Depends(get_db)):

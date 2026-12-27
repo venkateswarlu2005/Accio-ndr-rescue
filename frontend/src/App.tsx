@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import axios from 'axios';
 import {
   Activity,
@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  Settings2,
   Truck,
   WalletCards,
   X,
@@ -18,7 +19,7 @@ import {
 
 const api = axios.create({ baseURL: import.meta.env.VITE_API_URL || 'http://localhost:8000' });
 
-type View = 'overview' | 'cases' | 'attention' | 'rescued';
+type View = 'overview' | 'cases' | 'attention' | 'rescued' | 'brands';
 type Notice = { kind: 'success' | 'error' | 'info'; text: string };
 type Row = {
   id: string;
@@ -59,6 +60,7 @@ const viewTitles: Record<View, string> = {
   cases: 'NDR cases',
   attention: 'Human queue',
   rescued: 'Rescued shipments',
+  brands: 'Brand settings',
 };
 
 function App() {
@@ -205,6 +207,22 @@ function App() {
     setReply('');
   };
 
+  const startCustomerConversation = async () => {
+    if (!selected || busy) return;
+    setBusy(true);
+    try {
+      const response = await api.post(`/api/shipments/${selected.id}/conversation`);
+      setSelected({ ...selected, conversation_id: response.data.conversation_id, conversation_status: response.data.status || 'CONTACTED' });
+      await load();
+      setNotice({ kind: 'success', text: 'Customer conversation started. Open Customer view to continue the chat.' });
+    } catch (error: any) {
+      const detailText = error?.response?.data?.detail;
+      setNotice({ kind: 'error', text: detailText || 'Could not start the customer conversation.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const m = data?.metrics || {};
   const title = viewTitles[view];
 
@@ -238,6 +256,9 @@ function App() {
           <button className="nav" onClick={syncFromTms} disabled={syncing} aria-busy={syncing}>
             <RefreshCw size={17} className={syncing ? 'spin' : ''} />{syncing ? 'Syncing TMS…' : 'Sync TMS'}
           </button>
+          <button className={`nav ${view === 'brands' ? 'active' : ''}`} aria-current={view === 'brands' ? 'page' : undefined} onClick={() => selectView('brands')}>
+            <Settings2 size={17} />Brand settings
+          </button>
         </nav>
         <div className="side-bottom"><div className="pilot-tag"><span />PILOT ENVIRONMENT</div><small>All times shown in IST</small></div>
       </aside>
@@ -265,6 +286,7 @@ function App() {
           </div>}
           {loadError && <div className="notice error" role="alert"><span>{loadError}</span><button className="outline" onClick={() => void load()}>Retry</button></div>}
 
+          {view === 'brands' ? <BrandSettings onNotice={setNotice} /> : <>
           <section className="metric-grid">
             <Metric label="Total NDRs" value={m.total_ndrs ?? '—'} icon={<Package />} sub="Tracked in workspace" color="blue" />
             <Metric label="Customers contacted" value={m.contacted ?? '—'} icon={<Activity />} sub="Conversation started" color="violet" />
@@ -313,6 +335,7 @@ function App() {
             </footer>
           </section>
           <div className="footnote"><ShieldAlert size={14} />A shipment counts as rescued only after a successful TMS write-back.</div>
+          </>}
         </div>
       </main>
 
@@ -322,6 +345,7 @@ function App() {
           <div className="drawer-top"><div><div className="eyebrow">SHIPMENT DETAIL</div><h2>{selected.awb}</h2></div><button className="icon-btn" aria-label="Close shipment details" onClick={() => setSelected(null)}><X size={18} /></button></div>
           <div className="drawer-scroll">
             <div className="detail-status"><Status value={selected.status} /><span>{labels[selected.reason] || selected.reason}</span></div>
+            {detail && !detail.conversation && <div className="start-card"><div><b>Customer not contacted</b><small>Start a localized conversation for this NDR.</small></div><button className="brand-save" disabled={busy} onClick={() => void startCustomerConversation()}>{busy ? 'Starting…' : 'Start conversation'}</button></div>}
             {detail?.conversation && <div className="chat-box">
               <div className="chat-header"><div className="customer-icon">{selected.customer_name?.slice(0, 1) || 'C'}</div><div><b>Customer conversation</b><small>{detail.conversation.status} · {selected.language.toUpperCase()}</small></div><button className="take" onClick={() => window.open(`/chat/${detail.conversation!.id}`, '_blank', 'noopener,noreferrer')}>Customer view</button><button className={detail.conversation.human_takeover ? 'take active' : 'take'} disabled={busy} onClick={() => act(`/api/conversations/${detail.conversation!.id}/takeover`, { enabled: !detail.conversation!.human_takeover })}>{detail.conversation.human_takeover ? 'Resume AI' : 'Take over'}</button></div>
               <div className="messages">{detail.conversation.messages.map((message, index) => <div className={`bubble-row ${message.sender === 'customer' ? 'left' : 'right'}`} key={`${message.created_at}-${index}`}><div className={`bubble ${message.sender}`}>{message.text}<small>{new Date(message.created_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}</small></div></div>)}</div>
@@ -337,6 +361,114 @@ function App() {
       </>}
     </div>
   );
+}
+
+type BrandPolicy = {
+  brand_name: string;
+  tone: 'warm' | 'professional' | 'concise';
+  allowed_actions: string[];
+  languages: string[];
+  greetings: Record<string, string>;
+};
+
+const BRAND_ACTIONS = [
+  ['reattempt', 'Schedule another delivery attempt'],
+  ['address_update', 'Correct delivery address'],
+  ['prepaid', 'Switch COD to prepaid'],
+  ['rto', 'Confirm return to sender'],
+  ['opt_out', 'Honor STOP opt-out'],
+];
+const BRAND_LANGUAGES = [['en', 'English'], ['hi', 'Hindi'], ['hinglish', 'Hinglish'], ['ta', 'Tamil']];
+
+function BrandSettings({ onNotice }: { onNotice: (notice: Notice) => void }) {
+  const [brands, setBrands] = useState<BrandPolicy[]>([]);
+  const [selectedName, setSelectedName] = useState('');
+  const [draft, setDraft] = useState<BrandPolicy | null>(null);
+  const [newName, setNewName] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const reload = async (preferred?: string) => {
+    setLoading(true);
+    try {
+      const response = await api.get('/api/admin/brands');
+      const items: BrandPolicy[] = response.data.brands || [];
+      setBrands(items);
+      const nextName = preferred || selectedName || items[0]?.brand_name || '';
+      setSelectedName(nextName);
+      setDraft(items.find((item) => item.brand_name === nextName) || null);
+    } catch {
+      onNotice({ kind: 'error', text: 'Could not load brand settings.' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { void reload(); }, []);
+
+  const edit = (changes: Partial<BrandPolicy>) => setDraft((current) => current ? { ...current, ...changes } : current);
+  const toggle = (field: 'allowed_actions' | 'languages', value: string) => {
+    if (!draft || (field === 'allowed_actions' && value === 'opt_out')) return;
+    const current = draft[field];
+    edit({ [field]: current.includes(value) ? current.filter((item) => item !== value) : [...current, value] } as Partial<BrandPolicy>);
+  };
+
+  const save = async (name = selectedName, policy = draft) => {
+    if (!name.trim() || !policy) return;
+    setSaving(true);
+    try {
+      const response = await api.put(`/api/admin/brands/${encodeURIComponent(name.trim())}`, {
+        tone: policy.tone,
+        allowed_actions: policy.allowed_actions,
+        languages: policy.languages,
+        greetings: policy.greetings,
+      });
+      const saved: BrandPolicy = response.data;
+      setBrands((items) => [...items.filter((item) => item.brand_name !== saved.brand_name), saved].sort((a, b) => a.brand_name.localeCompare(b.brand_name)));
+      setSelectedName(saved.brand_name);
+      setDraft(saved);
+      setNewName('');
+      onNotice({ kind: 'success', text: `Settings saved for ${saved.brand_name}.` });
+    } catch (error: any) {
+      const message = error?.response?.data?.detail;
+      onNotice({ kind: 'error', text: message || 'Could not save brand settings.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const addBrand = async (event: FormEvent) => {
+    event.preventDefault();
+    const name = newName.trim();
+    if (!name) return;
+    const next: BrandPolicy = { brand_name: name, tone: 'warm', allowed_actions: ['reattempt', 'address_update', 'prepaid', 'rto', 'opt_out'], languages: ['en', 'hi', 'hinglish', 'ta'], greetings: {} };
+    await save(name, next);
+  };
+
+  if (loading) return <div className="brand-panel"><p>Loading brand settings…</p></div>;
+  return <section className="brand-panel">
+    <div className="brand-panel-heading"><div><h2>Brand conversation policy</h2><p>Choose the actions and languages each brand can use. STOP opt-out remains enabled for every brand.</p></div>
+      <form className="brand-create" onSubmit={addBrand}><input aria-label="New brand name" placeholder="Add a brand" value={newName} onChange={(event) => setNewName(event.target.value)} /><button className="outline" disabled={saving || !newName.trim()}>Add brand</button></form>
+    </div>
+    {brands.length === 0 ? <p>No brands loaded yet. Add a brand to create its policy.</p> : <>
+      <label className="brand-select-label">Brand<select value={selectedName} onChange={(event) => { setSelectedName(event.target.value); setDraft(brands.find((item) => item.brand_name === event.target.value) || null); }}>
+        {brands.map((brand) => <option key={brand.brand_name} value={brand.brand_name}>{brand.brand_name}</option>)}
+      </select></label>
+      {draft && <>
+        <label className="brand-select-label">Conversation tone<select value={draft.tone} onChange={(event) => edit({ tone: event.target.value as BrandPolicy['tone'] })}>
+          <option value="warm">Warm</option><option value="professional">Professional</option><option value="concise">Concise</option>
+        </select></label>
+        <div className="brand-options-grid">
+          <div><h3>Allowed actions</h3>{BRAND_ACTIONS.map(([value, label]) => <label className="brand-check" key={value}><input type="checkbox" checked={value === 'opt_out' || draft.allowed_actions.includes(value)} disabled={value === 'opt_out'} onChange={() => toggle('allowed_actions', value)} />{label}</label>)}</div>
+          <div><h3>Supported languages</h3>{BRAND_LANGUAGES.map(([value, label]) => <label className="brand-check" key={value}><input type="checkbox" checked={draft.languages.includes(value)} onChange={() => toggle('languages', value)} />{label}</label>)}</div>
+        </div>
+        <label className="brand-select-label">Custom greeting for {BRAND_LANGUAGES.find(([code]) => code === draft.languages[0])?.[1] || 'English'} (optional)
+          <input value={draft.greetings[draft.languages[0] || 'en'] || ''} maxLength={120} placeholder="Use the default greeting" onChange={(event) => edit({ greetings: { ...draft.greetings, [draft.languages[0] || 'en']: event.target.value } })} />
+        </label>
+        <button className="brand-save" disabled={saving || draft.languages.length === 0} onClick={() => void save()}>{saving ? 'Saving…' : `Save ${draft.brand_name} settings`}</button>
+      </>}
+    </>}
+  </section>;
 }
 
 function Metric({ label, value, icon, sub, color }: any) {

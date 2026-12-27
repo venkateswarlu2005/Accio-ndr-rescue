@@ -6,12 +6,12 @@
 |---|---|---|
 | M1 | Discovery note with users, current process, measurable RTO/reattempt targets, scope, and risks | Implemented in `docs/discovery.md` |
 | M2 | TMS retries/backoff, limits, pagination, and safe idempotent writes | Implemented; live sandbox read and one reattempt write verified on 27 Dec 2026; full contract coverage remains incomplete |
-| M3 | Correct multilingual workflows, structured outcome, confirmation, reminder, refusal/abuse handling | Partial: deterministic finite templates/rules; no Groq agent and limited conversation API coverage |
+| M3 | Correct multilingual workflows, structured outcome, confirmation, reminder, refusal/abuse handling | Core English, Hindi, Hinglish, and Tamil workflows include action gates, brand language policy, refusal confirmation, and safe handoff; free-form understanding remains rule based |
 | M4 | TMS write-back and per-shipment event timeline | Implemented; one live sandbox reattempt returned succeeded and was visible in the per-shipment operation record on 27 Dec 2026 |
-| M5 | Live ops list, filters, chat view, takeover, and contacted/resolved/rescued/time metrics | Live frontend and API checked; full browser visual review and all dashboard interactions not run |
+| M5 | Live ops list, filters, chat view, human takeover, and contacted/resolved/rescued/time metrics | Source now has working section navigation, dashboard refresh, background TMS sync feedback, and a start-conversation action; latest commit still needs a Render deploy and browser review |
 | M6 | PII safety, no false discount/refund promises, STOP opt-out | Partial: no customer message reaches Groq and logs omit message/PII; API lacks authentication and no external messaging provider is connected |
-| G1 | 300-sample evaluation and cost per rescue | Harness/report implemented; not run without a functioning sandbox key. Inference cost is ₹0 in current deterministic build |
-| G2 | Per-brand tone, allowed actions, languages | Not implemented |
+| G1 | 300-sample evaluation and cost per rescue | Included 300-sample harness pairs unique unused shipments by brand and reason and reports accuracy by brand/language/reason; full live run not executed because it writes sandbox outcomes. Inference cost is ₹0 in this deterministic build |
+| G2 | Per-brand tone, allowed actions, languages | Implemented in persisted brand policy API and operations console; latest source requires Render deploy; STOP remains enabled for every brand |
 | Bonus | Pincode serviceability, Tamil/Hindi script, voice | Pincode check and Tamil/Hindi script handling implemented; voice not implemented |
 
 | Requirement | Implementation | Verification | Status |
@@ -29,14 +29,14 @@
 | One reminder then escalation, block after STOP | reminder endpoint, due scheduler, `CustomerOptOut` | STOP unit test; no reminder/opt-out TMS integration test | Partial |
 | Exact evaluation start and message routes gated by `ENABLE_EVAL_ENDPOINTS` | `/api/eval/conversations` and `/{id}/messages` | `test_api.py` plus live sandbox conversation and reattempt on 27 Dec 2026 | Implemented; one live workflow exercised |
 | Stateful timeline, conversation, messages, operation, opt-out tables | `backend/app/models.py`, Alembic migration | migration generated and applied locally | Implemented |
-| Operations metrics, search, reason/status/language/date filters, details and timelines | `frontend/src/App.tsx`, dashboard APIs | Vite production build | Implemented; no browser visual review |
+| Operations metrics, search, reason/status/language/date filters, details, timelines, and start-conversation action | `frontend/src/App.tsx`, dashboard APIs | Vite production build | Implemented in source; deploy and browser review pending |
 | Human takeover, pause automation, manual reply, resume | conversation action APIs and dashboard drawer | No focused automated takeover test | Partial; manual replies are persisted, not delivered through an external messaging provider |
 | Customer chat and typing/loading states | `frontend/src/CustomerChat.tsx` | Vite production build | Implemented as web demo; no WhatsApp provider |
-| Load all 300 sample conversations and report outcomes by language/reason | `backend/evaluate.py` | Not run; needs pilot samples and seeded sandbox events | Implemented harness; runtime result unavailable |
+| Load all 300 sample conversations and report outcomes by brand/language/reason | `backend/evaluate.py`, `data/sample_conversations.jsonl` | Runner waits for poll completion and selects unique shipments per brand/reason; live 300-case run not executed | Implemented; full runtime score unavailable |
 | AI cost per rescued shipment | Dashboard returns inference cost | No Groq calls are currently made, so displayed inference cost is ₹0 after a rescue | Partial; hosting cost excluded |
-| Groq structured response/tool calling | Dependency and configuration only | No model invocation test | Not implemented |
+| Groq structured response/tool calling | Not used; deterministic workflows avoid sending customer text to a third-party model | No model invocation | Not in this build; backend policy code enforces structured actions |
 | Discovery document and business targets | `docs/discovery.md` | Reviewed against supplied brief/transcript | Implemented |
-| Docker deployment and 31 January availability | Render backend, static frontend, PostgreSQL, health endpoint | Live URLs and one sandbox write checked on 27 Dec 2026 | Deployed; uptime through 31 January depends on hosting plan and service configuration |
+| Docker deployment and 31 January availability | Render backend, static frontend, PostgreSQL, health endpoint | Live URLs and one sandbox write checked on 27 Dec 2026 | Previous source deployed; latest source changes require Render deploy; uptime through 31 January depends on hosting plan/configuration |
 | PII controls | No customer messages are sent to Groq; log messages avoid body/PII | No dedicated redaction test | Partial; API access control and at-rest encryption must be supplied by deployment |
 
 ## Automated checks run

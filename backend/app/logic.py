@@ -10,18 +10,22 @@ def is_stop(text: str) -> bool:
     normalized = re.sub(r"\s+", " ", normalized)
     return normalized in STOP or normalized.startswith("stop ")
 
-def is_abusive(text: str) -> bool: return any(word in text.lower() for word in ABUSE)
+def is_abusive(text: str) -> bool:
+    low = text.lower()
+    return any(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", low) for word in ABUSE)
 
 def is_confirmation(text: str) -> bool:
     value = "".join(ch if (unicodedata.category(ch)[0] in {"L", "M", "N"} or ch.isspace()) else " " for ch in text.lower())
     value = re.sub(r"\s+", " ", value).strip()
-    return any(x in value for x in ("yes", "haan", "ha sahi", "हाँ", "हां", "சரி", "ஆம்"))
+    approved = {"yes", "yes please", "yeah", "yep", "haan", "haan sahi hai", "ha sahi", "theek hai", "हाँ", "हां", "हाँ सही है", "ஆம்", "சரி", "ஆமாம்", "ஆம் சரி"}
+    return value in approved or re.match(r"^(?:yes|yeah|yep|haan|हाँ|हां|ஆம்|சரி)(?:\s|$)", value) is not None
 
 def detect_language(text: str, fallback="en"):
     if re.search(r"[\u0B80-\u0BFF]", text): return "ta"
     if re.search(r"[\u0900-\u097F]", text): return "hi"
     low = text.lower()
     if any(x in low for x in ("haan", "nahi", "kal", "parso", "ghar", "chahiye", "theek", "bhai")): return "hinglish"
+    if re.search(r"\b(tomorrow|today|morning|afternoon|evening|please|yes|yeah|address|pincode|house|flat|delivery|payment|online|cash|correct|near|landmark|want|switch)\b", low): return "en"
     return fallback if fallback in {"en", "hi", "hinglish", "ta"} else "en"
 
 def localized(lang, key):
@@ -32,6 +36,71 @@ def localized(lang, key):
       "hinglish": {"start_unavailable":"Aaj delivery nahi ho paayi. Kya aap reattempt chahenge? Date aur slot bata dein: morning, afternoon ya evening.","start_address":"Delivery address confirm nahi hua. House/flat number, street/locality, landmark aur pincode bhej dein.","start_cod":"Delivery nahi ho paayi. Kya aap cash ke bajay online payment karna chahenge?","start_refused":"Samajh gaye. Kya aap confirm karte hain ki shipment wapas bhejna hai?","start_future":"Kaunsi date aur slot theek rahega? Morning, afternoon ya evening.","ask":"Please baaki details bhi bhej dein, hum check karenge.","invalid":"Yeh date ya slot available nahi hai. Aaj se agle 3 din mein (Sunday nahi), morning, afternoon ya evening chunein.","invalid_pin":"Is pincode par delivery available nahi hai. Koi doosra pincode bhej dein.","confirm":"Kya aap in details ko confirm karte hain?","done":"Aapka request delivery system mein bhej diya gaya hai.","rto":"Aapka decision record karke shipment return ke liye bhej diya hai.","optout":"Aap opt out ho gaye hain. Ab koi message nahi bheja jayega.","abuse":"Sorry aapko dikkat hui. Main yeh case operations team ko de raha hoon.","reminder":"Kya aap abhi bhi delivery mein help chahenge?","human":"Ab yeh conversation operations team sambhalegi."},
       "ta": {"start_unavailable":"இன்று விநியோகம் செய்ய முடியவில்லை. மீண்டும் முயற்சி செய்ய வேண்டுமா? தேதி மற்றும் காலை, மதியம் அல்லது மாலை நேரத்தைத் தெரிவிக்கவும்.","start_address":"விநியோக முகவரியை உறுதிப்படுத்த முடியவில்லை. வீட்டு எண், தெரு/பகுதி, அடையாளம் மற்றும் அஞ்சல் குறியீட்டை அனுப்பவும்.","start_cod":"விநியோகம் முடியவில்லை. ரொக்கத்திற்குப் பதிலாக ஆன்லைனில் செலுத்த விரும்புகிறீர்களா?","start_refused":"விநியோகத்தைப் பெற விரும்பவில்லை என்பதை உறுதிப்படுத்துகிறீர்களா?","start_future":"உங்களுக்கு ஏற்ற தேதி மற்றும் காலை, மதியம் அல்லது மாலை நேரத்தைத் தெரிவிக்கவும்.","ask":"சரிபார்க்க மீதமுள்ள விவரங்களையும் அனுப்பவும்.","invalid":"இன்று முதல் 3 நாட்களுக்குள் (ஞாயிறு தவிர) காலை, மதியம் அல்லது மாலை தேர்வு செய்யவும்.","invalid_pin":"இந்த அஞ்சல் குறியீட்டில் விநியோகம் இல்லை. வேறு குறியீட்டை அனுப்பவும்.","confirm":"இந்த விவரங்களை உறுதிப்படுத்துகிறீர்களா?","done":"உங்கள் கோரிக்கை விநியோக அமைப்பிற்கு அனுப்பப்பட்டது.","rto":"உங்கள் முடிவு பதிவு செய்யப்பட்டு திருப்பி அனுப்பும் செயல்முறைக்கு அனுப்பப்பட்டது.","optout":"செய்திகள் நிறுத்தப்பட்டன. இனி செய்தி அனுப்பமாட்டோம்.","abuse":"உங்களுக்கு ஏற்பட்ட சிரமத்திற்கு மன்னிக்கவும். இதை எங்கள் குழுவிடம் ஒப்படைக்கிறேன்.","reminder":"இந்த விநியோகத்திற்கு இன்னும் உதவி வேண்டுமா?","human":"இந்த உரையாடலை எங்கள் செயல்பாட்டுக் குழு தொடரும்."}}
     return messages.get(lang, messages["en"]).get(key, messages["en"].get(key, ""))
+
+CONCISE_MESSAGES = {
+    "en": {
+        "start_unavailable": "Would you like another delivery attempt? Share a date within 3 days and a morning, afternoon, or evening slot.",
+        "start_address": "Send your house or flat, street, landmark, and six-digit pincode.",
+        "start_cod": "Would you like to pay online instead of cash?",
+        "start_refused": "Do you want to refuse this delivery and return the shipment?",
+        "start_future": "Which date and slot work: morning, afternoon, or evening?",
+        "ask": "Please share the missing details.",
+        "confirm": "Reply yes to confirm these details.",
+    },
+    "hi": {
+        "start_unavailable": "क्या आप डिलीवरी फिर से मंगवाना चाहेंगे? अगले 3 दिनों में तारीख और सुबह, दोपहर या शाम का स्लॉट बताएं।",
+        "start_address": "घर या फ्लैट नंबर, सड़क, लैंडमार्क और 6 अंकों का पिनकोड भेजें।",
+        "start_cod": "क्या आप नकद की जगह ऑनलाइन भुगतान करना चाहेंगे?",
+        "start_refused": "क्या आप डिलीवरी लेने से मना करके पार्सल वापस भेजना चाहते हैं?",
+        "start_future": "कौन सी तारीख और स्लॉट ठीक रहेगा: सुबह, दोपहर या शाम?",
+        "ask": "कृपया बाकी जानकारी भेजें।",
+        "confirm": "पुष्टि के लिए हाँ लिखें।",
+    },
+    "hinglish": {
+        "start_unavailable": "Delivery dobara chahiye? Agle 3 din mein date aur morning, afternoon ya evening slot batayein.",
+        "start_address": "House ya flat number, street, landmark aur 6 digit pincode bhejein.",
+        "start_cod": "Cash ki jagah online payment karna chahenge?",
+        "start_refused": "Kya aap delivery lene se mana karke parcel return karna chahte hain?",
+        "start_future": "Kaunsi date aur slot theek rahega: morning, afternoon ya evening?",
+        "ask": "Please baaki details bhejein.",
+        "confirm": "Confirm karne ke liye yes likhein.",
+    },
+    "ta": {
+        "start_unavailable": "மீண்டும் விநியோகம் வேண்டுமா? அடுத்த 3 நாட்களில் தேதியையும் காலை, மதியம் அல்லது மாலை நேரத்தையும் தெரிவிக்கவும்.",
+        "start_address": "வீட்டு எண், தெரு, அடையாள இடம், 6 இலக்க அஞ்சல் குறியீட்டை அனுப்பவும்.",
+        "start_cod": "பணமாகச் செலுத்துவதற்குப் பதிலாக இணையத்தில் செலுத்த விரும்புகிறீர்களா?",
+        "start_refused": "இந்த விநியோகத்தை மறுத்து, பார்சலைத் திருப்பி அனுப்ப விரும்புகிறீர்களா?",
+        "start_future": "எந்த தேதி மற்றும் நேரம் வசதியாக இருக்கும்: காலை, மதியம் அல்லது மாலை?",
+        "ask": "மீதமுள்ள விவரங்களை அனுப்பவும்.",
+        "confirm": "உறுதிப்படுத்த ஆம் என்று பதிலளிக்கவும்.",
+    },
+}
+
+PROFESSIONAL_PREFIX = {
+    "en": "Hello. ",
+    "hi": "नमस्ते। ",
+    "hinglish": "Namaste. ",
+    "ta": "வணக்கம். ",
+}
+
+def brand_message(lang: str, key: str, policy: dict) -> str:
+    tone = policy.get("tone", "warm")
+    text = CONCISE_MESSAGES.get(lang, {}).get(key) if tone == "concise" else None
+    if not text:
+        text = localized(lang, key)
+    if tone == "professional" and (key.startswith("start_") or key in {"ask", "confirm"}):
+        text = PROFESSIONAL_PREFIX.get(lang, "") + text
+    if key.startswith("start_"):
+        greeting = (policy.get("greetings") or {}).get(lang, "").strip()
+        if greeting:
+            text = f"{greeting} {text}"
+    return text
+
+def is_negative(text: str) -> bool:
+    value = "".join(ch if (unicodedata.category(ch)[0] in {"L", "M", "N"} or ch.isspace()) else " " for ch in text.lower())
+    value = re.sub(r"\s+", " ", value).strip()
+    negatives = {"no", "nope", "nahi", "nahin", "not correct", "illa", "இல்லை", "नहीं", "नही"}
+    return value in negatives or re.match(r"^(?:no|nope|nahi|nahin|नहीं|नही|இல்லை)(?:\s|$)", value) is not None
 
 def extract_address(text: str, city: str):
     pin = re.search(r"\b(\d{6})\b", text)

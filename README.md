@@ -18,7 +18,7 @@ TMS routes and payloads are based on the live sandbox root documentation: `GET /
 - Backend health: https://accio-ndr-rescue.onrender.com/health
 - Public source: https://github.com/venkateswarlu2005/Accio-ndr-rescue
 
-Live smoke check on 27 Dec 2026: frontend and backend responded, database and TMS configuration were available, and one sandbox reattempt write completed with a succeeded operation. This is a single workflow check, not the full 300-sample evaluation.
+Live smoke check on 27 Dec 2026: frontend and backend responded, database and TMS configuration were available, and one sandbox reattempt write completed with a succeeded operation. This is a single workflow check, not the full 300-sample evaluation. Latest source changes are in GitHub; deploy that commit to Render before relying on the updated console and brand settings.
 
 ## Features
 
@@ -27,6 +27,7 @@ Live smoke check on 27 Dec 2026: frontend and backend responded, database and TM
 - Address completeness and pincode serviceability checks; reattempt date, Sunday, and slot checks.
 - Idempotent reattempt, address, prepaid, RTO, and opt-out writes.
 - Exactly one reminder for a non-response before escalation to operations.
+- Per-brand tone, enabled actions, supported languages, and optional localized greetings.
 - Dashboard with NDR counts, outcomes, search/filtering, timeline, chat, and human takeover controls.
 - Evaluation endpoints at the required paths, enabled by `ENABLE_EVAL_ENDPOINTS=true`.
 - Evaluation runner using all supplied sample records and producing JSON and Markdown reports.
@@ -67,13 +68,13 @@ Start a poll with `POST /api/admin/poll` or set `POLL_INTERVAL_SECONDS` to enabl
 
 ## Evaluation
 
-Place the pilot pack files in `data/` (the provided paths can also be passed to the runner). With the backend running and a TMS tenant key configured:
+The pilot conversation sample is included at `data/sample_conversations.jsonl`. With the backend running and an authorized TMS tenant key configured, run:
 
 ```powershell
-python backend/evaluate.py --samples path/to/sample_conversations.jsonl --base-url http://localhost:8000 --report-dir reports
+python backend/evaluate.py --base-url http://localhost:8000 --report-dir reports
 ```
 
-The runner uses live evaluation endpoints and therefore needs a sandbox key and seeded events. It polls the configured backend tenant, pairs each sample with an unused NDR of the same reason, and records actual persisted outcomes. For offline policy and TMS transport tests, run `pytest backend/tests`.
+The runner uses live evaluation endpoints and therefore needs a sandbox key and seeded events. It waits for the background poll to finish, pairs each sample with a unique unused NDR of the same brand and reason, and reports outcome accuracy by brand, language, and NDR reason. A run can write TMS outcomes for seeded sandbox shipments; use an authorized evaluation tenant.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the system design and [the requirement checklist](docs/requirements-checklist.md) for implementation status and verification coverage.
 
@@ -97,6 +98,8 @@ For local Docker Compose, run `docker compose up --build -d` after configuring `
 ## Demo access
 
 The MVP has no username/password login. The operations dashboard is open to anyone with the URL; do not put real customer data or production TMS credentials behind this unauthenticated demo. The customer chat opens from a conversation's **Customer view** button. A working TMS API key is required for live polling and write-back.
+
+Brand policies are available under **Brand settings** in the operations console and through `GET /api/admin/brands` and `PUT /api/admin/brands/{brand_name}`. STOP opt-out remains enabled for every brand.
 
 ## AI usage
 
