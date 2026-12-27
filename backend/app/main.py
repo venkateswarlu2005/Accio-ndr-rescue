@@ -1,9 +1,10 @@
-import asyncio, hashlib, logging, re
+import asyncio, hashlib, logging, re, uuid
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from statistics import median
 from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -28,6 +29,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Dellivery NDR Rescue", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_url], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+poll_lock = asyncio.Lock()
 
 @app.get("/health")
 def health(): return {"status": "ok"}
@@ -63,15 +65,16 @@ def store_event(db: Session, event: dict):
     return True
 
 async def poll_with_client(client: TMSClient):
-    events = await client.all_ndrs("open")
-    db = SessionLocal(); count = 0
-    try:
-        for e in events:
-            if store_event(db, e): count += 1
-        db.commit()
-    except Exception: db.rollback(); raise
-    finally: db.close()
-    return {"fetched": len(events), "new": count}
+    async with poll_lock:
+        events = await client.all_ndrs("open")
+        db = SessionLocal(); count = 0
+        try:
+            for e in events:
+                if store_event(db, e): count += 1
+            db.commit()
+        except Exception: db.rollback(); raise
+        finally: db.close()
+        return {"fetched": len(events), "new": count}
 
 async def poll_loop():
     while True:
@@ -100,10 +103,30 @@ def run_due_reminders():
         db.commit(); return sent
     finally: db.close()
 
+async def run_manual_poll(job_id: str):
+    app.state.poll_job = {"id": job_id, "status": "running", "started_at": datetime.now(timezone.utc).isoformat()}
+    try:
+        result = await poll_with_client(TMSClient())
+        app.state.poll_job = {"id": job_id, "status": "succeeded", "result": result, "finished_at": datetime.now(timezone.utc).isoformat()}
+    except TMSFailure as exc:
+        app.state.poll_job = {"id": job_id, "status": "failed", "error": str(exc), "finished_at": datetime.now(timezone.utc).isoformat()}
+    except Exception as exc:
+        log.exception("Manual TMS poll failed (%s)", type(exc).__name__)
+        app.state.poll_job = {"id": job_id, "status": "failed", "error": "TMS sync failed unexpectedly", "finished_at": datetime.now(timezone.utc).isoformat()}
+
 @app.post("/api/admin/poll")
-async def admin_poll(db: Session = Depends(get_db)):
-    try: return await poll_with_client(TMSClient())
-    except TMSFailure as exc: raise HTTPException(502, str(exc))
+async def admin_poll():
+    current = getattr(app.state, "poll_job", None)
+    if current and current.get("status") == "running":
+        return JSONResponse(status_code=202, content=current)
+    job_id = str(uuid.uuid4())
+    app.state.poll_job = {"id": job_id, "status": "running", "started_at": datetime.now(timezone.utc).isoformat()}
+    app.state.poll_task = asyncio.create_task(run_manual_poll(job_id))
+    return JSONResponse(status_code=202, content={"id": job_id, "status": "running"})
+
+@app.get("/api/admin/poll/status")
+def admin_poll_status():
+    return getattr(app.state, "poll_job", {"status": "idle"})
 
 def reason_start_key(reason):
     return {"CUSTOMER_NOT_REACHABLE":"start_unavailable", "ADDRESS_ISSUE":"start_address", "COD_NOT_READY":"start_cod", "CUSTOMER_REFUSED":"start_refused", "FUTURE_DELIVERY_REQUESTED":"start_future"}.get(reason, "start_unavailable")
